@@ -23,17 +23,15 @@ def display_clean_section():
 
     clean_file = st.file_uploader(
         "Upload your clean dataset",
-        type=["csv", "tsv", "xlsx", "xls", "xlsm"],
+        type=["csv", "tsv", "xlsx", "xls", "xlsm", "json", "jsonl", "ndjson"],
         key="clean_dataset_uploader",
     )
 
     if clean_file is None:
-        st.info("Please upload a clean CSV or Excel dataset to begin.")
+        st.info("Please upload a clean CSV, Excel, or JSON dataset to begin.")
         # Clear clean state if file removed
-        if "clean_metadata" in st.session_state:
-            del st.session_state["clean_metadata"]
-        if "clean_query_history" in st.session_state:
-            del st.session_state["clean_query_history"]
+        for key in ("clean_metadata", "clean_dataset_id", "clean_query_history"):
+            st.session_state.pop(key, None)
         return
 
     # Initialize query history in session state
@@ -53,6 +51,7 @@ def display_clean_section():
             try:
                 res = fetch_clean_metadata(clean_file)
                 st.session_state["clean_metadata"] = res.get("metadata", {})
+                st.session_state["clean_dataset_id"] = res.get("dataset_id")
                 st.session_state["clean_file_id"] = file_id
                 st.session_state["clean_query_history"] = []
             except Exception as e:
@@ -78,15 +77,21 @@ def display_clean_section():
     # Expandable Metadata Inspection
     with st.expander("📋 View Column Details & Data Types"):
         col_groups = metadata.get("column_groups", {})
-        sub_c1, sub_c2, sub_c3 = st.columns(3)
+        sub_c1, sub_c2, sub_c3, sub_c4, sub_c5 = st.columns(5)
         with sub_c1:
-            st.markdown(f"**Numeric Columns ({len(col_groups.get('numeric', []))})**")
+            st.markdown(f"**Numeric ({len(col_groups.get('numeric', []))})**")
             st.write(col_groups.get("numeric", []))
         with sub_c2:
             st.markdown(f"**Categorical ({len(col_groups.get('categorical', []))})**")
             st.write(col_groups.get("categorical", []))
         with sub_c3:
-            st.markdown(f"**Text / Other ({len(col_groups.get('text', []))})**")
+            st.markdown(f"**Datetime ({len(col_groups.get('datetime', []))})**")
+            st.write(col_groups.get("datetime", []))
+        with sub_c4:
+            st.markdown(f"**Boolean ({len(col_groups.get('boolean', []))})**")
+            st.write(col_groups.get("boolean", []))
+        with sub_c5:
+            st.markdown(f"**Text ({len(col_groups.get('text', []))})**")
             st.write(col_groups.get("text", []))
 
         # Sample records table
@@ -107,43 +112,43 @@ def display_clean_section():
     # Quick prompt buttons
     st.markdown("**Sample Prompts:**")
     prompt_col1, prompt_col2, prompt_col3 = st.columns(3)
-    preset_query = None
 
     num_cols = col_groups.get("numeric", [])
     cat_cols = col_groups.get("categorical", [])
     col_a = num_cols[0] if num_cols else "first column"
-    col_b = num_cols[1] if len(num_cols) > 1 else col_a
     cat_a = cat_cols[0] if cat_cols else "category"
+
+    def _select_preset(text: str) -> None:
+        st.session_state["clean_query_input"] = text
+        st.session_state["clean_auto_submit"] = True
 
     with prompt_col1:
         q1 = f"What is the average {col_a}?"
-        if st.button(f"🔍 {q1}", key="btn_q1"):
-            preset_query = q1
+        st.button(f"🔍 {q1}", key="btn_q1", on_click=_select_preset, args=(q1,))
     with prompt_col2:
         q2 = f"Top 5 rows ordered by {col_a}"
-        if st.button(f"📈 {q2}", key="btn_q2"):
-            preset_query = q2
+        st.button(f"📈 {q2}", key="btn_q2", on_click=_select_preset, args=(q2,))
     with prompt_col3:
         q3 = f"Plot a bar chart of {col_a} by {cat_a}"
-        if st.button(f"📊 {q3}", key="btn_q3"):
-            preset_query = q3
+        st.button(f"📊 {q3}", key="btn_q3", on_click=_select_preset, args=(q3,))
 
     query_input = st.text_input(
         "Enter your query:",
-        value=preset_query or "",
         placeholder="Type your question here and click Submit...",
         key="clean_query_input",
     )
 
     submit_clicked = st.button("🚀 Submit Query", type="primary", key="btn_submit_query")
+    should_submit = submit_clicked or st.session_state.pop("clean_auto_submit", False)
 
-    if submit_clicked and query_input.strip():
+    if should_submit and query_input.strip():
         with st.spinner("Analyzing query, generating Python code, and computing answer..."):
             try:
                 response = submit_clean_query(
                     file=clean_file,
                     query=query_input.strip(),
                     metadata=metadata,
+                    dataset_id=st.session_state.get("clean_dataset_id"),
                 )
 
                 # Append to history

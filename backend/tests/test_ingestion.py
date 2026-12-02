@@ -274,3 +274,177 @@ def test_mixed_date_and_unit_formats_are_flagged_for_review():
         if action.action == "review_mixed_format"
     }
     assert review_columns == {"event_date", "weight"}
+
+
+def test_colliding_normalized_headers_record_actual_unique_names():
+    file_input = BytesIO(b"First Name,First-Name\nAlice,Bob\n")
+    file_input.name = "headers.csv"
+
+    df, report = load_file(file_input)
+
+    assert report["status"] == "success"
+    assert list(df.columns) == ["first_name", "first_name_2"]
+    assert report["structural"]["normalized_columns"] == [
+        {"original": "First Name", "new": "first_name"},
+        {"original": "First-Name", "new": "first_name_2"},
+    ]
+    assert [col["normalized_name"] for col in report["raw_profile"]["columns"]] == [
+        "first_name",
+        "first_name_2",
+    ]
+
+
+def test_sniff_csv_handles_multibyte_utf8_across_sample_boundary():
+    prefix = b"text,num\n" + (b"a" * (1024 * 1024 - 10))
+    # 4-byte emoji placed right across the 1 MiB boundary
+    payload = prefix + "🚀".encode("utf-8") + b",1\n"
+    file_input = BytesIO(payload)
+    file_input.name = "utf8_boundary.csv"
+
+    df, report = load_file(file_input)
+
+    assert report["status"] == "success", report["errors"]
+    assert len(df) == 1
+    assert df.iloc[0]["num"] == 1
+
+
+def test_load_json_and_jsonl_datasets():
+    json_input = BytesIO(b'[{"city": "Paris", "pop": 2}, {"city": "Lyon", "pop": 1}]')
+    json_input.name = "cities.json"
+    df_json, report_json = load_file(json_input)
+
+    assert report_json["status"] == "success"
+    assert report_json["file_type"] == "json"
+    assert df_json.to_dict("records") == [
+        {"city": "Paris", "pop": 2},
+        {"city": "Lyon", "pop": 1},
+    ]
+
+    jsonl_input = BytesIO(b'{"city": "Berlin", "pop": 3}\n{"city": "Munich", "pop": 1}\n')
+    jsonl_input.name = "cities.jsonl"
+    df_jsonl, report_jsonl = load_file(jsonl_input)
+
+    assert report_jsonl["status"] == "success"
+    assert report_jsonl["file_type"] == "jsonl"
+    assert len(df_jsonl) == 2
+
+
+def test_load_excel_selects_requested_sheet_and_records_skipped():
+    excel_buffer = BytesIO()
+    with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+        pd.DataFrame({"a": [1]}).to_excel(writer, sheet_name="Summary", index=False)
+        pd.DataFrame({"b": [2]}).to_excel(writer, sheet_name="Details", index=False)
+    excel_buffer.seek(0)
+    excel_buffer.name = "multi.xlsx"
+
+    df, report = load_file(excel_buffer, sheet_name="Details")
+
+    assert report["status"] == "success"
+    assert report["selected_worksheet"] == "Details"
+    assert report["worksheet_names"] == ["Summary", "Details"]
+    assert report["skipped_worksheets"] == ["Summary"]
+    assert df.to_dict("records") == [{"b": 2}]
+
+
+def test_raw_profiler_ignores_null_like_markers_for_semantic_typing_and_parses_scientific():
+    from app.profiling.parsing import parse_numeric_value
+
+    assert parse_numeric_value("1.5e3") == 1500
+    assert parse_numeric_value("-2.5E-2") == -0.025
+    assert parse_numeric_value("1e500") is None
+
+    raw = pd.DataFrame(
+        {
+            "age": ["25", "NA", "", "30", "missing", "35", "40", "1000"],
+            "sci": ["1e2", "2e2", "3e2", "4e2", "5e2", "6e2", "7e2", "100"],
+            "ts": [
+                "2025-01-01T10:00:00Z",
+                "2025-01-02T11:00:00Z",
+                "2025-01-03",
+                "2025-01-04",
+                "NA",
+                "2025-01-06",
+                "2025-01-07",
+                "2025-01-08",
+            ],
+            "city": ["Paris", "Paris", "London", "London", "Berlin", "Madrid", "Paris", "London"],
+            "flag": ["yes", "no", "NA", "", "yes", "no", "yes", "no"],
+        }
+    )
+
+    report = profile_raw_dataframe(raw)
+    profiles = {col["name"]: col for col in report["columns"]}
+
+    assert profiles["age"]["semantic_type"] == "numeric"
+    assert profiles["age"]["numeric_like_percentage"] == 100.0
+    assert profiles["age"]["outlier_count"] == 1
+    assert profiles["age"]["outlier_values"] == [1000.0]
+
+    assert profiles["sci"]["semantic_type"] == "numeric"
+    assert profiles["sci"]["mixed_format_warning"] is False
+
+    assert profiles["ts"]["semantic_type"] == "datetime"
+    assert profiles["ts"]["mixed_format_warning"] is False
+
+    assert profiles["city"]["semantic_type"] == "categorical"
+    assert profiles["flag"]["semantic_type"] == "boolean"
+    assert profiles["flag"]["boolean_like_percentage"] == 100.0
+
+
+def test_header_detection_preserves_real_headers_with_variable_text_and_missing_numerics():
+    csv_bytes = (
+        b"Index,Organization Id,Name,Website,Country,Description,Founded,Industry,Number of employees\n"
+        b"1,ORG001,Alpha Corp,https://alpha.example,Finland,Short note,1998,Software,120\n"
+        b"2,ORG002,Beta LLC,https://beta.example,Germany,Much longer multi word description here,NA,Plastics,1500\n"
+        b"3,ORG003,Gamma Inc,https://gamma.example,India,Mid description,2012,Finance,NA\n"
+    )
+    file_input = BytesIO(csv_bytes)
+    file_input.name = "organizations.csv"
+
+    df, report = load_file(file_input)
+
+    assert report["status"] == "success"
+    assert report["header_present"] is True
+    assert list(df.columns) == [
+        "index",
+        "organization_id",
+        "name",
+        "website",
+        "country",
+        "description",
+        "founded",
+        "industry",
+        "number_of_employees",
+    ]
+    assert report["raw_profile"]["columns"][7]["name"] == "Industry"
+
+
+def test_header_detection_handles_genuinely_headerless_csv():
+    file_input = BytesIO(b"1,Alice,25\n2,Bob,30\n3,Charlie,35\n")
+    file_input.name = "no_header.csv"
+
+    df, report = load_file(file_input)
+
+    assert report["status"] == "success"
+    assert report["header_present"] is False
+    assert list(df.columns) == ["column_1", "column_2", "column_3"]
+    assert len(df) == 3
+
+
+def test_loader_honors_delimiter_header_and_convert_null_like_options():
+    file_input = BytesIO(b"a;b\n1;NA\n2;\n")
+    file_input.name = "custom.csv"
+
+    df, report = load_file(
+        file_input,
+        header_override=True,
+        delimiter_override=";",
+        convert_null_like=True,
+    )
+
+    assert report["status"] == "success"
+    assert report["delimiter"] == ";"
+    assert report["header_present"] is True
+    actions = {(a["action"], a["columns"][0]) for a in report["preprocessing_plan"]["actions"]}
+    assert ("replace_null_like", "b") in actions
+    assert ("replace_empty_strings", "b") in actions

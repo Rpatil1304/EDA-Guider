@@ -1235,11 +1235,67 @@ def build_final_report_chain():
 # Main Validation Function
 # ================================================================
 
+_TRANSIENT_LLM_MARKERS = ("503", "502", "504", "429", "resource exhausted")
+_NON_RETRYABLE_NETWORK_MARKERS = (
+    "dns resolution",
+    "getaddrinfo",
+    "name or service not known",
+    "nodename nor servname",
+    "connection refused",
+    "api_key",
+)
+_FORBIDDEN_LLM_KEYS = {"sample_values", "outlier_values", "html", "cleaned_dataframe"}
+
+
+def _sanitize_for_llm(value: Any) -> Any:
+    """Recursively strip raw dataset row/sample/outlier values before LLM calls."""
+
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_for_llm(item)
+            for key, item in value.items()
+            if key not in _FORBIDDEN_LLM_KEYS
+        }
+    if isinstance(value, list):
+        return [_sanitize_for_llm(item) for item in value]
+    return value
+
+
+def _invoke_with_transient_retry(chain: Any, payload: dict[str, Any], label: str) -> Any:
+    """Invoke a LangChain runnable with bounded backoff on transient API errors."""
+
+    import time
+
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return chain.invoke(payload)
+        except Exception as error:
+            lowered = str(error).lower()
+            is_non_retryable = any(
+                marker in lowered for marker in _NON_RETRYABLE_NETWORK_MARKERS
+            )
+            is_transient = (
+                not is_non_retryable
+                and any(marker in lowered for marker in _TRANSIENT_LLM_MARKERS)
+            )
+            if not is_transient or attempt == max_attempts:
+                raise
+            wait_seconds = 3 * attempt
+            print(
+                f"{label} received transient error ({type(error).__name__}). "
+                f"Waiting {wait_seconds}s before retry {attempt + 1}/{max_attempts}..."
+            )
+            time.sleep(wait_seconds)
+    raise RuntimeError(f"{label} failed unexpectedly.")
+
+
 def validate_visualization_recommendations(
     raw_profile_report: dict[str, Any],
     preprocessing_summary_report: dict[str, Any],
     statistical_profile: dict[str, Any],
     visualization_recommendations: list[dict[str, Any]],
+    dataset_context: str | None = None,
 ) -> LLMVisualizationValidationResponse:
     """
     Review deterministic visualization recommendations using
@@ -1257,13 +1313,12 @@ def validate_visualization_recommendations(
         preprocessing_summary_report,
         statistical_profile,
         visualization_recommendations,
+        dataset_context=dataset_context,
     )
 
     print("\n========== MODEL 1 START ==========")
 
-    result = chain.invoke(
-        prepared_input
-    )
+    result = _invoke_with_transient_retry(chain, prepared_input, "Model 1")
 
     print("========== MODEL 1 COMPLETE ==========\n")
 
@@ -1312,6 +1367,7 @@ def prepare_visualization_validation_input(
     preprocessing_summary_report: dict[str, Any],
     statistical_profile: dict[str, Any],
     visualization_recommendations: list[dict[str, Any]],
+    dataset_context: str | None = None,
 ) -> dict[str, Any]:
     """
     Prepare complete privacy-safe evidence for Gemini visualization
@@ -1350,6 +1406,8 @@ def prepare_visualization_validation_input(
             {},
         ),
     }
+    if dataset_context and dataset_context.strip():
+        raw_dataset_information["user_context"] = dataset_context.strip()
 
     # ------------------------------------------------------------
     # Preprocessing information
@@ -1496,13 +1554,13 @@ def prepare_visualization_validation_input(
     # Final Model 1 input
     # ------------------------------------------------------------
 
-    return {
+    return _sanitize_for_llm({
         "raw_dataset_information": raw_dataset_information,
         "preprocessing_information": preprocessing_information,
         "cleaned_data_information": cleaned_dataset_information,
         "statistical_information": statistical_information,
         "rule_recommendations": rule_recommendations,
-    }
+    })
 
 def prepare_final_report_input(
     pipeline_result: dict[str, Any],
@@ -1608,6 +1666,9 @@ def prepare_final_report_input(
         ),
         "conversion_quality": conversion_quality,
     }
+    dataset_context = pipeline_result.get("dataset_context")
+    if isinstance(dataset_context, str) and dataset_context.strip():
+        raw_dataset_information["user_context"] = dataset_context.strip()
 
     preprocessing_information = {
         "summary": preprocessing_summary.get(
@@ -1732,14 +1793,14 @@ def prepare_final_report_input(
     # Final Model 2 input
     # ------------------------------------------------------------
 
-    return {
+    return _sanitize_for_llm({
         "raw_dataset_information": raw_dataset_information,
         "preprocessing_information": preprocessing_information,
         "cleaned_data_information": cleaned_dataset_information,
         "statistical_information": statistical_information,
         "visualization_candidates": visualization_candidates,
         "visualization_information": selected_visualizations,
-    }
+    })
 
 
 def generate_final_report(
@@ -1751,8 +1812,6 @@ def generate_final_report(
     The LLM receives only privacy-safe structured evidence.
     """
 
-    import time
-
     chain = build_final_report_chain()
 
     prepared_input = prepare_final_report_input(
@@ -1761,49 +1820,8 @@ def generate_final_report(
 
     print("\n========== MODEL 2 START ==========")
 
-    max_attempts = 3
+    result = _invoke_with_transient_retry(chain, prepared_input, "Model 2")
 
-    for attempt in range(1, max_attempts + 1):
+    print("========== MODEL 2 COMPLETE ==========\n")
 
-        try:
-            print(
-                f"Model 2 attempt {attempt}/{max_attempts}"
-            )
-
-            result = chain.invoke(
-                prepared_input
-            )
-
-            print(
-                "========== MODEL 2 COMPLETE ==========\n"
-            )
-
-            return result
-
-        except Exception as error:
-
-            error_message = str(error)
-
-            # Retry only temporary Google/Gemini availability errors.
-            if "503" not in error_message:
-                raise
-
-            if attempt == max_attempts:
-                print(
-                    "Model 2 failed after "
-                    f"{max_attempts} attempts."
-                )
-                raise
-
-            wait_seconds = 3 * attempt
-
-            print(
-                f"Model 2 received 503. "
-                f"Waiting {wait_seconds} seconds before retry..."
-            )
-
-            time.sleep(wait_seconds)
-
-    raise RuntimeError(
-        "Model 2 failed unexpectedly."
-    )
+    return result

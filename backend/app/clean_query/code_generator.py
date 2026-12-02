@@ -61,11 +61,56 @@ SAMPLE RECORDS (first 2 rows):
 
 
 def _clean_code_block(raw_text: str) -> str:
-    """Extract clean Python code from LLM markdown response."""
-    match = re.search(r"```(?:python)?(.*?)```", raw_text, re.DOTALL)
-    if match:
-        return match.group(1).strip()
-    return raw_text.strip()
+    """Extract clean Python or JSON payload from an outer markdown fence."""
+    stripped = raw_text.strip()
+    outer_match = re.fullmatch(
+        r"```(?:python|json)?\s*\n?(.*?)\n?\s*```",
+        stripped,
+        re.DOTALL | re.IGNORECASE,
+    )
+    if outer_match:
+        return outer_match.group(1).strip()
+    any_match = re.search(
+        r"```(?:python|json)?\s*\n?(.*?)\n?\s*```",
+        stripped,
+        re.DOTALL | re.IGNORECASE,
+    )
+    if any_match:
+        return any_match.group(1).strip()
+    return stripped
+
+
+def _parse_code_response(raw_text: str, default_explanation: str) -> Dict[str, Any]:
+    """Parse and normalize a structured code-generation response into a dict."""
+    parsed: Any = None
+    candidates = [raw_text.strip(), _clean_code_block(raw_text)]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+            break
+        except json.JSONDecodeError:
+            continue
+
+    if not isinstance(parsed, dict):
+        parsed = {
+            "intent": "calculation",
+            "chart_type": "none",
+            "explanation": default_explanation,
+            "code": _clean_code_block(raw_text),
+        }
+
+    code_value = parsed.get("code")
+    if not isinstance(code_value, str) or not code_value.strip():
+        raise ValueError("LLM response did not contain executable Python code.")
+
+    return {
+        "intent": str(parsed.get("intent") or "calculation"),
+        "chart_type": str(parsed.get("chart_type") or "none"),
+        "explanation": str(parsed.get("explanation") or default_explanation),
+        "code": _clean_code_block(code_value),
+    }
 
 
 def generate_python_code(
@@ -135,26 +180,7 @@ Write the response in the specified JSON structure."""
         temperature=0.0,
         model_name=model_name,
     )
-    try:
-        parsed = json.loads(raw_text)
-    except json.JSONDecodeError:
-        # Fallback if wrapped in markdown
-        cleaned = _clean_code_block(raw_text)
-        try:
-            parsed = json.loads(cleaned)
-        except Exception:
-            parsed = {
-                "intent": "calculation",
-                "chart_type": "none",
-                "explanation": "Extracted code from response.",
-                "code": cleaned,
-            }
-
-    # Ensure code field has clean python syntax
-    if "code" in parsed and isinstance(parsed["code"], str):
-        parsed["code"] = _clean_code_block(parsed["code"])
-
-    return parsed
+    return _parse_code_response(raw_text, "Extracted code from response.")
 
 
 def refine_python_code(
@@ -227,22 +253,5 @@ Please provide the corrected Python code in the specified JSON structure."""
         temperature=0.0,
         model_name=model_name,
     )
-    try:
-        parsed = json.loads(raw_text)
-    except json.JSONDecodeError:
-        cleaned = _clean_code_block(raw_text)
-        try:
-            parsed = json.loads(cleaned)
-        except Exception:
-            parsed = {
-                "intent": "calculation",
-                "chart_type": "none",
-                "explanation": "Corrected code extracted.",
-                "code": cleaned,
-            }
-
-    if "code" in parsed and isinstance(parsed["code"], str):
-        parsed["code"] = _clean_code_block(parsed["code"])
-
-    return parsed
+    return _parse_code_response(raw_text, "Corrected code extracted.")
 

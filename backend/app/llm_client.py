@@ -40,8 +40,10 @@ def get_model_name(default: str = "gemini-3.1-flash-lite-preview") -> str:
     return os.getenv("GEMINI_MODEL", default)
 
 
-def get_genai_client() -> genai.Client:
+def get_genai_client():
     """Return an initialized Google GenAI direct client."""
+    from google import genai
+
     return genai.Client(api_key=get_google_api_key())
 
 

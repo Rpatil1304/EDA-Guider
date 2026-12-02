@@ -36,6 +36,7 @@ def generate_preprocessing_plan_from_raw_profile(
     df: pd.DataFrame,
     raw_profile: dict,
     date_dayfirst: bool | None = None,
+    convert_null_like: bool = False,
 ) -> PreprocessingPlan:
     """Create non-mutating preprocessing proposals from raw profile evidence.
 
@@ -80,6 +81,27 @@ def generate_preprocessing_plan_from_raw_profile(
                 actions, column, "strip_whitespace", confidence,
                 f"Detected leading or trailing whitespace in {whitespace_count} value(s).",
             )
+        if convert_null_like and is_string_like:
+            null_like_count = int(profile.get("null_like_count", 0))
+            empty_count = int(profile.get("empty_string_count", 0)) + int(
+                profile.get("whitespace_only_count", 0)
+            )
+            if null_like_count > 0:
+                _add_action(
+                    actions,
+                    column,
+                    "replace_null_like",
+                    100.0,
+                    f"Normalized {null_like_count} explicit null-like text marker(s) to missing values.",
+                )
+            if empty_count > 0:
+                _add_action(
+                    actions,
+                    column,
+                    "replace_empty_strings",
+                    100.0,
+                    f"Normalized {empty_count} empty or whitespace-only string(s) to missing values.",
+                )
         if profile.get("is_index_like"):
             _add_action(
                 actions, column, "review_index_column", 100.0,
@@ -125,7 +147,7 @@ def generate_preprocessing_plan_from_raw_profile(
                 actions, column, "review_ambiguous_date_format", 100.0,
                 "Numeric date values are ambiguous without an explicit day-first or month-first policy; automatic conversion was not applied.",
             )
-        if boolean_score >= 70 and is_string_like and semantic_type == "boolean":
+        if boolean_score >= 80 and is_string_like and semantic_type == "boolean":
             _add_action(
                 actions, column, "convert_to_boolean", boolean_score,
                 f"{boolean_score:.1f}% of non-null values match boolean representations such as yes/no or true/false.",
@@ -147,7 +169,11 @@ def generate_preprocessing_plan_from_raw_profile(
                 unique_ratio * 100,
                 "The column has high cardinality and variable-length string values, so it is likely free text.",
             )
-        if profile.get("has_case_variations") and profile.get("is_categorical"):
+        if (
+            profile.get("has_case_variations")
+            and profile.get("is_categorical")
+            and semantic_type == "categorical"
+        ):
             _add_action(
                 actions, column, "normalize_case", 100.0,
                 "Categorical values contain inconsistent capitalization.",

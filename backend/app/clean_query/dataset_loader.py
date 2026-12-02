@@ -14,6 +14,14 @@ from typing import Any, BinaryIO, Optional, Union
 import pandas as pd
 
 
+from app.ingestion.loader import (
+    SUPPORTED_EXTENSIONS,
+    _detect_encoding,
+    _load_json_dataframe,
+    _sniff_csv,
+)
+
+
 SupportedFile = Union[str, os.PathLike, BinaryIO, bytes]
 
 
@@ -22,27 +30,7 @@ def load_clean_dataset(
     filename: Optional[str] = None,
     sheet_name: Optional[Union[str, int]] = 0,
 ) -> pd.DataFrame:
-    """Load a clean dataset from a CSV, TSV, or Excel file/buffer.
-
-    Parameters
-    ----------
-    file_source : Union[str, os.PathLike, BinaryIO, bytes]
-        File path, file-like object (e.g. Streamlit UploadedFile), or raw bytes.
-    filename : Optional[str]
-        Explicit filename or extension hint if file_source does not have a `.name` attribute.
-    sheet_name : Optional[Union[str, int]]
-        For Excel files, the sheet to read (defaults to 0, the first sheet).
-
-    Returns
-    -------
-    pd.DataFrame
-        Loaded pandas DataFrame.
-
-    Raises
-    ------
-    ValueError
-        If the file format is unsupported, unreadable, or produces an empty DataFrame.
-    """
+    """Load a clean dataset from CSV, TSV, Excel, JSON, or JSONL."""
     detected_name = filename
     raw_bytes: bytes
 
@@ -61,14 +49,14 @@ def load_clean_dataset(
     elif hasattr(file_source, "read"):
         if not detected_name and hasattr(file_source, "name"):
             detected_name = str(file_source.name)
-        
+
         # Seek to beginning if possible
         if hasattr(file_source, "seek"):
             try:
                 file_source.seek(0)
             except Exception:
                 pass
-        
+
         content = file_source.read()
         if isinstance(content, str):
             raw_bytes = content.encode("utf-8")
@@ -89,18 +77,20 @@ def load_clean_dataset(
 
     # If extension is still missing, try to infer from magic bytes
     if not extension:
+        stripped = raw_bytes.lstrip()
         if raw_bytes.startswith(b"PK\x03\x04"):
             extension = "xlsx"
         elif raw_bytes.startswith(b"\xd0\xcf\x11\xe0"):
             extension = "xls"
+        elif stripped.startswith((b"{", b"[")):
+            extension = "json"
         else:
             extension = "csv"
 
-    supported_extensions = {"csv", "tsv", "xlsx", "xls", "xlsm"}
-    if extension not in supported_extensions:
+    if extension not in SUPPORTED_EXTENSIONS:
         raise ValueError(
             f"Unsupported file format '.{extension}'. "
-            "Supported formats are CSV, TSV, XLSX, XLS, and XLSM."
+            "Supported formats are CSV, TSV, XLSX, XLS, XLSM, JSON, and JSONL."
         )
 
     # Load based on format
@@ -118,37 +108,27 @@ def load_clean_dataset(
         except Exception as exc:
             raise ValueError(f"Failed to read Excel file (.xls): {exc}") from exc
 
+    elif extension in {"json", "jsonl", "ndjson"}:
+        try:
+            df, _ = _load_json_dataframe(raw_bytes, extension)
+        except Exception as exc:
+            raise ValueError(f"Failed to read JSON file (.{extension}): {exc}") from exc
+
     else:
-        # CSV or TSV
-        delimiter = "\t" if extension == "tsv" else None
-        df = None
-        encodings_to_try = ["utf-8", "utf-8-sig", "latin-1", "cp1252"]
-
-        for enc in encodings_to_try:
-            try:
-                buffer.seek(0)
-                if delimiter:
-                    df = pd.read_csv(buffer, encoding=enc, sep=delimiter)
-                else:
-                    df = pd.read_csv(buffer, encoding=enc)
-                break
-            except (UnicodeDecodeError, pd.errors.ParserError):
-                continue
-
-        if df is None:
-            # Fallback using chardet if available
-            try:
-                import chardet
-                detected = chardet.detect(raw_bytes[:10000])
-                detected_enc = detected.get("encoding")
-                if detected_enc:
-                    buffer.seek(0)
-                    df = pd.read_csv(buffer, encoding=detected_enc, sep=delimiter)
-            except Exception:
-                pass
-
-        if df is None:
-            raise ValueError("Failed to decode and parse CSV/TSV file with supported encodings.")
+        # CSV or TSV with encoding + delimiter sniffing
+        encoding, _, _ = _detect_encoding(raw_bytes)
+        delimiter, header_present, _ = _sniff_csv(raw_bytes, encoding)
+        if extension == "tsv":
+            delimiter = "\t"
+        try:
+            df = pd.read_csv(
+                io.BytesIO(raw_bytes),
+                encoding=encoding,
+                sep=delimiter,
+                header=0 if header_present else None,
+            )
+        except Exception as exc:
+            raise ValueError(f"Failed to decode and parse CSV/TSV file: {exc}") from exc
 
     # Validate resulting dataframe
     if df.empty:

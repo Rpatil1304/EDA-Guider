@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from app.profiling.parsing import parse_numeric_series
 from app.schemas.statistics import (
     BooleanStatistics,
     CategoricalStatistics,
@@ -39,6 +40,7 @@ from app.schemas.statistics import (
 # Keep categorical evidence bounded.
 # We do not want a high-cardinality column to create a huge evidence object.
 _TOP_CATEGORY_LIMIT = 10
+_NULL_LIKE_VALUES = {"", "na", "n/a", "nan", "null", "none", "missing"}
 
 
 # ---------------------------------------------------------------------------
@@ -140,10 +142,13 @@ def _calculate_numeric_statistics(
 ) -> NumericStatistics:
     """Calculate deterministic statistics for a numeric column."""
 
-    numeric_series = pd.to_numeric(
-        series,
-        errors="coerce",
-    )
+    if pd.api.types.is_numeric_dtype(series):
+        numeric_series = pd.to_numeric(series, errors="coerce")
+    else:
+        numeric_series = pd.to_numeric(
+            parse_numeric_series(series),
+            errors="coerce",
+        )
 
     valid = numeric_series.dropna()
 
@@ -276,10 +281,15 @@ def _calculate_datetime_statistics(
 ) -> DatetimeStatistics:
     """Calculate statistics for a datetime column."""
 
-    datetime_series = pd.to_datetime(
-        series,
-        errors="coerce",
-    )
+    if pd.api.types.is_datetime64_any_dtype(series):
+        datetime_series = series
+    else:
+        datetime_series = pd.to_datetime(
+            series,
+            errors="coerce",
+            format="mixed",
+            utc=True,
+        )
 
     valid = datetime_series.dropna()
 
@@ -324,6 +334,12 @@ def _calculate_boolean_statistics(
     """Calculate statistics for a boolean column."""
 
     valid = series.dropna()
+    valid = valid[
+        ~valid.map(
+            lambda value: isinstance(value, str)
+            and value.strip().lower() in _NULL_LIKE_VALUES
+        )
+    ]
 
     count = int(valid.shape[0])
 
@@ -375,17 +391,30 @@ def _calculate_correlation_matrix(
     df: pd.DataFrame,
     numeric_columns: list[str],
 ) -> dict[str, dict[str, float]]:
-    """Calculate Pearson correlation for eligible numeric columns."""
+    """Calculate Pearson correlation for varying eligible numeric columns."""
 
     if len(numeric_columns) < 2:
         return {}
 
-    numeric_df = df[numeric_columns].apply(
-        pd.to_numeric,
-        errors="coerce",
+    numeric_df = pd.DataFrame(
+        {
+            col: (
+                pd.to_numeric(df[col], errors="coerce")
+                if pd.api.types.is_numeric_dtype(df[col])
+                else pd.to_numeric(parse_numeric_series(df[col]), errors="coerce")
+            )
+            for col in numeric_columns
+        }
     )
 
-    correlation = numeric_df.corr(
+    varying_columns = [
+        col for col in numeric_df.columns
+        if numeric_df[col].nunique(dropna=True) > 1
+    ]
+    if len(varying_columns) < 2:
+        return {}
+
+    correlation = numeric_df[varying_columns].corr(
         method="pearson",
     )
 
@@ -457,8 +486,22 @@ def build_statistical_profile(
             "preprocessing_summary must be a dictionary."
         )
 
-    n_rows = int(df.shape[0])
-    n_cols = int(df.shape[1])
+    handoff = preprocessing_summary.get("downstream_handoff", {})
+    sampling = handoff.get("sampling", {}) if isinstance(handoff, dict) else {}
+    max_rows = sampling.get("max_rows")
+    if (
+        isinstance(sampling, dict)
+        and sampling.get("applied")
+        and isinstance(max_rows, int)
+        and max_rows > 0
+        and len(df) > max_rows
+    ):
+        analysis_df = df.sample(n=max_rows, random_state=42)
+    else:
+        analysis_df = df
+
+    n_rows = int(analysis_df.shape[0])
+    n_cols = int(analysis_df.shape[1])
 
     profile = StatisticalProfile(
         n_rows=n_rows,
@@ -480,7 +523,7 @@ def build_statistical_profile(
     # ---------------------------------------------------------------
 
     eligible_columns = _get_eligible_columns(
-        df,
+        analysis_df,
         preprocessing_summary,
     )
 
@@ -492,7 +535,7 @@ def build_statistical_profile(
 
     for column in eligible_columns:
 
-        series = df[column]
+        series = analysis_df[column]
 
         column_profile = column_profiles.get(
             str(column),
@@ -637,7 +680,7 @@ def build_statistical_profile(
 
     profile.correlation_matrix = (
         _calculate_correlation_matrix(
-            df,
+            analysis_df,
             eligible_numeric_columns,
         )
     )

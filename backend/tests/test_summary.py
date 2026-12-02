@@ -114,3 +114,33 @@ def test_summary_builds_downstream_handoff_with_exclusions_and_sampling_metadata
     assert "notes" not in handoff["eligible_columns"]
     assert handoff["sampling"]["applied"] is False
     assert handoff["sampling"]["cleaned_dataset_changed"] is False
+
+
+def test_summary_avoids_cross_attaching_duplicate_logs_and_excludes_index_or_all_null():
+    raw = pd.DataFrame([[0, "A", "1", None], [1, "B", "2", None]], columns=["Unnamed: 0", "value", "value", "empty"])
+    raw_profile = profile_raw_dataframe(raw)
+    cleaned = raw.copy()
+    cleaned.columns = ["column_1", "value", "value_2", "empty"]
+    # Mark column_1 as index-like in cleaned for verification
+    log = [
+        {
+            "columns": ["value"],
+            "action": "classify_as_categorical",
+            "status": "executed",
+            "reason": "test",
+        },
+        {
+            "columns": ["value_2"],
+            "action": "convert_to_numeric",
+            "status": "executed",
+            "reason": "test",
+        },
+    ]
+
+    summary = build_preprocessing_summary_report(raw_profile, cleaned, log)
+    col1 = next(item for item in summary["columns"] if item["column_after"] == "value")
+    col2 = next(item for item in summary["columns"] if item["column_after"] == "value_2")
+
+    assert [a["action"] for a in col1["actions"]] == ["classify_as_categorical"]
+    assert [a["action"] for a in col2["actions"]] == ["convert_to_numeric"]
+    assert "empty" not in summary["downstream_handoff"]["eligible_columns"]

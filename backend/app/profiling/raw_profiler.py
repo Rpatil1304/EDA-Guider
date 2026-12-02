@@ -7,13 +7,14 @@ import re
 
 import pandas as pd
 
-from app.profiling.parsing import numeric_parse_mask
+from app.profiling.parsing import numeric_parse_mask, parse_numeric_series
 
 
 _HIGH_CARDINALITY_RATIO = 0.90
 _HIGH_CORRELATION_THRESHOLD = 0.95
 _HIGH_MISSING_RATIO = 0.50
 _SAMPLE_SIZE = 5
+_OUTLIER_SAMPLE_LIMIT = 100
 _NULL_LIKE_VALUES = {"", "na", "n/a", "nan", "null", "none", "missing"}
 _BOOLEAN_VALUES = {"true", "false", "yes", "no", "y", "n", "1", "0"}
 _NUMERIC_PATTERN = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
@@ -21,10 +22,18 @@ _ID_NAME_PATTERN = re.compile(
     r"(^|[_\s-])(id|uuid|guid|identifier|code|account_number|reference_number)($|[_\s-])",
     re.IGNORECASE,
 )
-_ISO_DATE_PATTERN = re.compile(r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$")
-_NUMERIC_DATE_PATTERN = re.compile(r"^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}$")
+_ISO_DATE_PATTERN = re.compile(
+    r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
+)
+_NUMERIC_DATE_PATTERN = re.compile(
+    r"^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$"
+)
 _NAMED_DATE_PATTERN = re.compile(r"[A-Za-z]{3,9}")
 _UNIT_PATTERN = re.compile(r"[A-Za-z%²$€£₹]+")
+
+
+def _is_null_like_marker(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() in _NULL_LIKE_VALUES
 
 
 def _json_safe(value: Any) -> Any:
@@ -51,25 +60,34 @@ def _format_signatures(string_values: pd.Series) -> set[str]:
     """Collect conservative date and unit-format signatures for review."""
 
     signatures: set[str] = set()
-    for value in string_values.tolist():
-        text = value.strip()
+    substantive = string_values[~string_values.map(_is_null_like_marker)]
+    if substantive.empty:
+        return signatures
+    numeric_mask = numeric_parse_mask(substantive)
+    for text_raw, is_numeric in zip(substantive.tolist(), numeric_mask.tolist()):
+        text = text_raw.strip()
         if _ISO_DATE_PATTERN.fullmatch(text):
             signatures.add("iso_date")
-        elif _NUMERIC_DATE_PATTERN.fullmatch(text):
+            continue
+        if _NUMERIC_DATE_PATTERN.fullmatch(text):
             signatures.add("numeric_date")
-        elif _NAMED_DATE_PATTERN.search(text) and any(
+            continue
+        if _NAMED_DATE_PATTERN.search(text) and any(
             marker in text.lower()
             for marker in ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
         ):
             signatures.add("named_date")
+            continue
+
+        if is_numeric:
+            signatures.add("unit:none")
+            continue
 
         has_measurement_signal = bool(re.search(r"\d|[%$€£₹²]", text))
         if has_measurement_signal:
             units = _UNIT_PATTERN.findall(text)
             if units:
                 signatures.add("unit:" + " ".join(sorted(unit.lower() for unit in units)))
-            elif numeric_parse_mask(pd.Series([text])).iloc[0]:
-                signatures.add("unit:none")
     return signatures
 
 
@@ -152,28 +170,40 @@ def _column_profile(series: pd.Series, row_count: int) -> dict:
 
     format_signatures = _format_signatures(string_values)
 
-    non_null_count = len(values)
-
-    numeric_like_count = int(
-        numeric_parse_mask(values).sum()
+    # Exclude null-like text markers ("NA", "", "missing", etc.) from semantic
+    # parseability denominators so missing strings don't block type inference.
+    substantive_values = values[~values.map(_is_null_like_marker)]
+    substantive_non_null_count = len(substantive_values)
+    substantive_unique_count = int(substantive_values.nunique()) if substantive_non_null_count else 0
+    substantive_unique_ratio = (
+        substantive_unique_count / substantive_non_null_count
+        if substantive_non_null_count
+        else 0.0
     )
+
+    numeric_mask = (
+        numeric_parse_mask(substantive_values)
+        if substantive_non_null_count
+        else pd.Series(dtype=bool)
+    )
+    numeric_like_count = int(numeric_mask.sum()) if substantive_non_null_count else 0
 
     datetime_like_count = 0
 
     if (
-        not pd.api.types.is_numeric_dtype(series)
+        substantive_non_null_count
+        and not pd.api.types.is_numeric_dtype(series)
         and not pd.api.types.is_bool_dtype(series)
     ):
-        parsed_datetimes = pd.to_datetime(
-            values,
-            errors="coerce",
-            format="mixed",
-            utc=True,
-        )
-
-        datetime_like_count = int(
-            pd.Series(parsed_datetimes).notna().sum()
-        )
+        non_numeric_candidates = substantive_values[~numeric_mask]
+        if not non_numeric_candidates.empty:
+            parsed_datetimes = pd.to_datetime(
+                non_numeric_candidates,
+                errors="coerce",
+                format="mixed",
+                utc=True,
+            )
+            datetime_like_count = int(pd.Series(parsed_datetimes).notna().sum())
 
     boolean_like_count = int(
         sum(
@@ -186,13 +216,22 @@ def _column_profile(series: pd.Series, row_count: int) -> dict:
                 isinstance(value, (int, float))
                 and value in (0, 1)
             )
-            for value in values.tolist()
+            for value in substantive_values.tolist()
         )
     )
 
+    substantive_strings = substantive_values[
+        substantive_values.map(lambda value: isinstance(value, str))
+    ]
+    substantive_string_count = len(substantive_strings)
+    substantive_avg_length = (
+        float(substantive_strings.map(len).mean())
+        if substantive_string_count
+        else 0.0
+    )
     variable_length = (
-        string_values.map(len).nunique() > 1
-        if string_count
+        substantive_strings.map(len).nunique() > 1
+        if substantive_string_count
         else False
     )
 
@@ -200,12 +239,15 @@ def _column_profile(series: pd.Series, row_count: int) -> dict:
         _ID_NAME_PATTERN.search(str(series.name))
     )
 
+    zero_based_seq = pd.Series(range(row_count))
+    one_based_seq = pd.Series(range(1, row_count + 1))
     index_like = (
         str(series.name).strip().lower()
         in {"", "unnamed: 0", "index"}
         and pd.api.types.is_numeric_dtype(series)
-        and series.reset_index(drop=True).equals(
-            pd.Series(range(row_count))
+        and (
+            series.reset_index(drop=True).equals(zero_based_seq)
+            or series.reset_index(drop=True).equals(one_based_seq)
         )
     )
 
@@ -231,65 +273,30 @@ def _column_profile(series: pd.Series, row_count: int) -> dict:
         )
 
     # ---------------------------------------------------------
-    # Numeric statistics
-    # ---------------------------------------------------------
-    outlier_count = 0
-    skewness = None
-
-    # Detect actual Boolean values even when the Series dtype is object.
-    non_null_values = values.tolist()
-
-    is_boolean_data = (
-        bool(non_null_values)
-        and all(isinstance(value, bool) for value in non_null_values)
-    )
-
-    # Boolean columns should not be treated as continuous numeric data.
-    if (
-        pd.api.types.is_bool_dtype(series)
-        or is_boolean_data
-    ):
-        numeric_values = pd.Series(dtype="float64")
-
-    else:
-        numeric_values = pd.to_numeric(
-            values,
-            errors="coerce",
-        )
-
-        numeric_values = numeric_values.dropna()
-
-        # Always use a real floating-point dtype for
-        # numerical statistics such as skewness.
-        numeric_values = numeric_values.astype("float64")
-
-    if len(numeric_values) >= 4:
-        q1 = numeric_values.quantile(0.25)
-        q3 = numeric_values.quantile(0.75)
-        iqr = q3 - q1
-
-        if iqr:
-            outlier_count = int(
-                (
-                    (numeric_values < q1 - 1.5 * iqr)
-                    | (numeric_values > q3 + 1.5 * iqr)
-                ).sum()
-            )
-
-        skewness = float(
-            numeric_values.skew()
-        )
-
-        if abs(skewness) >= 1:
-            warnings.append(
-                "Heavily skewed numeric column."
-            )
-
-    # ---------------------------------------------------------
     # Semantic type classification
     # ---------------------------------------------------------
 
-    if pd.api.types.is_bool_dtype(series):
+    is_boolean_data = (
+        bool(substantive_non_null_count)
+        and all(isinstance(value, bool) for value in substantive_values.tolist())
+    )
+
+    is_repeating_categorical = (
+        substantive_non_null_count > 0
+        and substantive_unique_count > 1
+        and (
+            substantive_unique_ratio <= 0.2
+            or (
+                substantive_unique_ratio <= 0.50
+                and substantive_unique_count < substantive_non_null_count
+                and substantive_unique_count <= 50
+                and substantive_avg_length <= 40
+                and not id_name_signal
+            )
+        )
+    )
+
+    if pd.api.types.is_bool_dtype(series) or is_boolean_data:
         semantic_type, classification_confidence = (
             "boolean",
             1.0,
@@ -319,37 +326,43 @@ def _column_profile(series: pd.Series, row_count: int) -> dict:
             1.0,
         )
 
+    elif pd.api.types.is_datetime64_any_dtype(series):
+        semantic_type, classification_confidence = (
+            "datetime",
+            1.0,
+        )
+
     elif (
         numeric_like_count
         and numeric_like_count
-        / max(1, non_null_count)
+        / max(1, substantive_non_null_count)
         >= 0.8
     ):
         semantic_type, classification_confidence = (
             "numeric",
-            numeric_like_count / non_null_count,
+            numeric_like_count / substantive_non_null_count,
         )
 
     elif (
         datetime_like_count
         and datetime_like_count
-        / max(1, non_null_count)
+        / max(1, substantive_non_null_count)
         >= 0.8
     ):
         semantic_type, classification_confidence = (
             "datetime",
-            datetime_like_count / non_null_count,
+            datetime_like_count / substantive_non_null_count,
         )
 
     elif (
         boolean_like_count
         and boolean_like_count
-        / max(1, non_null_count)
+        / max(1, substantive_non_null_count)
         >= 0.8
     ):
         semantic_type, classification_confidence = (
             "boolean",
-            boolean_like_count / non_null_count,
+            boolean_like_count / substantive_non_null_count,
         )
 
     elif (
@@ -361,23 +374,20 @@ def _column_profile(series: pd.Series, row_count: int) -> dict:
             unique_ratio,
         )
 
-    elif (
-        unique_ratio <= 0.2
-        and unique_count > 1
-    ):
+    elif is_repeating_categorical:
         semantic_type, classification_confidence = (
             "categorical",
-            1.0 - unique_ratio,
+            1.0 - substantive_unique_ratio,
         )
 
     elif (
-        string_count
-        and unique_ratio >= 0.9
+        substantive_string_count
+        and substantive_unique_ratio >= 0.9
         and variable_length
     ):
         semantic_type, classification_confidence = (
             "free_text",
-            unique_ratio,
+            substantive_unique_ratio,
         )
 
     else:
@@ -385,6 +395,47 @@ def _column_profile(series: pd.Series, row_count: int) -> dict:
             "unresolved",
             0.0,
         )
+
+    # ---------------------------------------------------------
+    # Numeric statistics (only for numeric columns)
+    # ---------------------------------------------------------
+    outlier_count = 0
+    outlier_values: list[Any] = []
+    skewness = None
+
+    if semantic_type == "numeric" and not is_boolean_data:
+        if pd.api.types.is_numeric_dtype(series):
+            numeric_values = values.dropna().astype("float64")
+        else:
+            numeric_values = (
+                parse_numeric_series(substantive_values)
+                .dropna()
+                .astype("float64")
+            )
+
+        if len(numeric_values) >= 4:
+            q1 = numeric_values.quantile(0.25)
+            q3 = numeric_values.quantile(0.75)
+            iqr = q3 - q1
+
+            if iqr:
+                outlier_mask = (numeric_values < q1 - 1.5 * iqr) | (
+                    numeric_values > q3 + 1.5 * iqr
+                )
+                outliers = numeric_values[outlier_mask]
+                outlier_count = int(len(outliers))
+                if outlier_count:
+                    outlier_values = [
+                        _json_safe(value)
+                        for value in outliers.iloc[:_OUTLIER_SAMPLE_LIMIT].tolist()
+                    ]
+
+            skewness = float(numeric_values.skew())
+
+            if abs(skewness) >= 1:
+                warnings.append(
+                    "Heavily skewed numeric column."
+                )
 
     # ---------------------------------------------------------
     # Final column profile
@@ -423,19 +474,19 @@ def _column_profile(series: pd.Series, row_count: int) -> dict:
         "has_case_variations": case_variation,
 
         "numeric_like_percentage": round(
-            numeric_like_count / non_null_count * 100,
+            numeric_like_count / substantive_non_null_count * 100,
             4,
-        ) if non_null_count else 0.0,
+        ) if substantive_non_null_count else 0.0,
 
         "datetime_like_percentage": round(
-            datetime_like_count / non_null_count * 100,
+            datetime_like_count / substantive_non_null_count * 100,
             4,
-        ) if non_null_count else 0.0,
+        ) if substantive_non_null_count else 0.0,
 
         "boolean_like_percentage": round(
-            boolean_like_count / non_null_count * 100,
+            boolean_like_count / substantive_non_null_count * 100,
             4,
-        ) if non_null_count else 0.0,
+        ) if substantive_non_null_count else 0.0,
 
         "is_likely_id": bool(
             row_count > 1
@@ -445,15 +496,11 @@ def _column_profile(series: pd.Series, row_count: int) -> dict:
 
         "is_index_like": bool(index_like),
 
-        "is_categorical": bool(
-            row_count > 0
-            and unique_ratio <= 0.20
-            and unique_count > 1
-        ),
+        "is_categorical": bool(is_repeating_categorical),
 
         "is_free_text": bool(
-            string_count > 0
-            and unique_ratio >= _HIGH_CARDINALITY_RATIO
+            substantive_string_count > 0
+            and substantive_unique_ratio >= _HIGH_CARDINALITY_RATIO
             and variable_length
         ),
 
@@ -480,30 +527,7 @@ def _column_profile(series: pd.Series, row_count: int) -> dict:
 
         "outlier_count": outlier_count,
 
-        "outlier_values": [
-            _json_safe(value)
-            for value in numeric_values[
-                (
-                    numeric_values
-                    < numeric_values.quantile(0.25)
-                    - 1.5
-                    * (
-                        numeric_values.quantile(0.75)
-                        - numeric_values.quantile(0.25)
-                    )
-                )
-                |
-                (
-                    numeric_values
-                    > numeric_values.quantile(0.75)
-                    + 1.5
-                    * (
-                        numeric_values.quantile(0.75)
-                        - numeric_values.quantile(0.25)
-                    )
-                )
-            ].tolist()
-        ] if outlier_count else [],
+        "outlier_values": outlier_values,
 
         "skewness": (
             round(skewness, 6)
@@ -560,19 +584,28 @@ def profile_raw_dataframe(df: pd.DataFrame) -> dict:
         for index in range(len(df.columns))
     ]
     duplicate_value_pairs = []
+    duplicate_value_indices: set[int] = set()
+    column_signatures = [
+        (
+            profile["dtype"],
+            profile["unique_count"],
+            profile["null_count"],
+        )
+        for profile in column_profiles
+    ]
     for left_index in range(len(df.columns)):
+        left_sig = column_signatures[left_index]
         for right_index in range(left_index + 1, len(df.columns)):
+            if left_sig != column_signatures[right_index]:
+                continue
             if df.iloc[:, left_index].equals(df.iloc[:, right_index]):
                 duplicate_value_pairs.append([
                     str(df.columns[left_index]), str(df.columns[right_index])
                 ])
-    duplicate_value_columns = {
-        column
-        for pair in duplicate_value_pairs
-        for column in pair
-    }
-    for profile in column_profiles:
-        profile["duplicate_value_column"] = profile["name"] in duplicate_value_columns
+                duplicate_value_indices.add(left_index)
+                duplicate_value_indices.add(right_index)
+    for index, profile in enumerate(column_profiles):
+        profile["duplicate_value_column"] = index in duplicate_value_indices
     warnings = [
         {
             "type": (

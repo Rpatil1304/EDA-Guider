@@ -77,6 +77,9 @@ def build_preprocessing_summary_report(
     cleaned_profile = _profile_with_kind(cleaned_dataframe, "cleaned")
     raw_columns = raw_profile_report.get("columns", [])
     cleaned_columns = cleaned_profile.get("columns", [])
+    all_after_names = {
+        col.get("name") for col in cleaned_columns if col.get("name") is not None
+    }
     column_count = max(len(raw_columns), len(cleaned_columns))
     column_summaries: list[dict] = []
 
@@ -88,8 +91,11 @@ def build_preprocessing_summary_report(
         related_logs = [
             deepcopy(entry)
             for entry in execution_log
-            if before_name in entry.get("columns", [])
-            or after_name in entry.get("columns", [])
+            if after_name in entry.get("columns", [])
+            or (
+                before_name in entry.get("columns", [])
+                and (before_name == after_name or before_name not in all_after_names)
+            )
         ]
         changes: dict[str, dict[str, Any]] = {}
         for field in _COMPARE_FIELDS:
@@ -124,14 +130,20 @@ def build_preprocessing_summary_report(
     for summary in column_summaries:
         after_profile = summary.get("after") or {}
         semantic_type = after_profile.get("semantic_type")
+        reasons: list[str] = []
 
         if semantic_type in {"identifier", "free_text", "unresolved"}:
+            reasons.append(f"semantic type is {semantic_type}")
+        if after_profile.get("is_index_like"):
+            reasons.append("column is an exported index")
+        if after_profile.get("null_percentage") == 100.0:
+            reasons.append("column is entirely null")
+
+        if reasons:
             excluded_columns.append(
                 {
                     "column": summary["column_after"] or summary["column_before"],
-                    "reasons": [
-                        f"semantic type is {semantic_type}"
-                    ],
+                    "reasons": reasons,
                 }
             )
 

@@ -216,6 +216,13 @@ def convert_to_boolean(
     return df
 
 
+_NULL_LIKE_VALUES = {"", "na", "n/a", "nan", "null", "none", "missing"}
+
+
+def _is_null_like_marker(value) -> bool:
+    return isinstance(value, str) and value.strip().lower() in _NULL_LIKE_VALUES
+
+
 def _parse_boolean_series(series: pd.Series) -> tuple[pd.Series, int]:
     """Convert Boolean representations and count unknown non-null values."""
 
@@ -225,7 +232,7 @@ def _parse_boolean_series(series: pd.Series) -> tuple[pd.Series, int]:
 
     def convert_value(value):
         nonlocal unknown_count
-        if pd.isna(value):
+        if pd.isna(value) or _is_null_like_marker(value):
             return pd.NA
         if isinstance(value, bool):
             return value
@@ -602,19 +609,18 @@ def execute_preprocessing_plan(
     # 5-7. Apply only high-confidence conversion proposals with rollback.
     conversion_actions = {
         "convert_to_numeric": pd.to_numeric,
-        "convert_to_datetime": lambda series, errors: pd.to_datetime(
-            series,
-            errors=errors,
-            format="mixed",
-            dayfirst=date_dayfirst if date_dayfirst is not None else False,
-            utc=True,
-        ),
+        "convert_to_datetime": pd.to_datetime,
         "convert_to_boolean": None,
     }
     conversion_seen: set[tuple[str, str]] = set()
     for action in actions:
         if action.action not in conversion_actions:
             continue
+        action_dayfirst = (
+            date_dayfirst
+            if date_dayfirst is not None
+            else action.parameters.get("dayfirst", False)
+        )
         for column in action.columns:
             key = (action.action, column)
             if key in conversion_seen:
@@ -630,12 +636,22 @@ def execute_preprocessing_plan(
                 log([column], action.action, "skipped", "Conversion confidence is below 0.80; manual review is required.", confidence=action.confidence)
                 continue
 
-            # Capture the missing-value count immediately before
-            # this conversion. Keep already-missing values separate
-            # from invalid non-null values.
+            # Capture missing counts before conversion, treating explicit null-like
+            # markers ("NA", "", etc.) as missing rather than invalid value loss.
             actual_nan_count_before = int(cleaned[column].isna().sum())
-
             null_before = float(cleaned[column].isna().mean())
+            substantive_mask = cleaned[column].notna() & ~cleaned[column].map(
+                _is_null_like_marker
+            )
+            substantive_count_before = int(substantive_mask.sum())
+            if substantive_count_before == 0:
+                log(
+                    [column],
+                    action.action,
+                    "skipped",
+                    "Column contains only null or null-like missing markers.",
+                )
+                continue
 
             if action.action == "convert_to_boolean":
                 converted, unknown_boolean_count = _parse_boolean_series(
@@ -644,28 +660,33 @@ def execute_preprocessing_plan(
             else:
                 unknown_boolean_count = 0
                 if action.action == "convert_to_numeric":
-                    converted = parse_numeric_series(cleaned[column])
-                else:
-                    converted = conversion_actions[action.action](
-                        cleaned[column],
+                    converted = pd.to_numeric(
+                        parse_numeric_series(cleaned[column]),
                         errors="coerce",
+                    )
+                else:
+                    datetime_input = cleaned[column].where(substantive_mask, pd.NA)
+                    converted = pd.to_datetime(
+                        datetime_input,
+                        errors="coerce",
+                        format="mixed",
+                        dayfirst=bool(action_dayfirst),
+                        utc=True,
                     )
 
             null_after = float(converted.isna().mean())
 
-            # Count only non-null values that became missing because
+            # Count only substantive non-null values that became missing because
             # they were invalid for the target conversion type.
-            invalid_non_null_count = int(
-                cleaned[column].notna().sum()
-                - converted.notna().sum()
+            invalid_non_null_count = max(
+                0,
+                int(
+                    substantive_count_before
+                    - converted[substantive_mask].notna().sum()
+                ),
             )
 
-            non_null_count_before = int(cleaned[column].notna().sum())
-            loss_ratio = (
-                invalid_non_null_count / non_null_count_before
-                if non_null_count_before
-                else 0.0
-            )
+            loss_ratio = invalid_non_null_count / substantive_count_before
             if (
                 loss_ratio > data_loss_threshold
                 or unknown_boolean_count > 0
@@ -751,6 +772,12 @@ def execute_preprocessing_plan(
         if action.action != "normalize_case":
             continue
         columns = safe_columns(action.columns)
+        requested_strategy = action.parameters.get("strategy", case_strategy)
+        resolved_strategy = (
+            requested_strategy
+            if requested_strategy in {"lower", "upper", "title"} and case_strategy == "lower"
+            else case_strategy
+        )
         for column in columns:
             if cleaned[column].isna().all():
                 log([column], "normalize_case", "skipped", "Column is entirely null.")
@@ -766,11 +793,15 @@ def execute_preprocessing_plan(
                     "Case normalization applies only to string-like categorical columns.",
                 )
                 continue
-            cleaned[column] = normalize_case(cleaned, [column], case_strategy)[column]
-            log([column], "normalize_case", "executed", f"Applied {case_strategy} case normalization to a confirmed categorical column.", strategy=case_strategy)
+            cleaned[column] = normalize_case(cleaned, [column], resolved_strategy)[column]
+            log([column], "normalize_case", "executed", f"Applied {resolved_strategy} case normalization to a confirmed categorical column.", strategy=resolved_strategy)
 
     # 9. Record all other plan actions, including preserves and review items.
-    executed_actions = {(entry["action"], entry["columns"][0]) for entry in execution_log if entry["columns"]}
+    executed_actions = {
+        (entry["action"], col)
+        for entry in execution_log
+        for col in entry.get("columns", [])
+    }
     for action in actions:
         if action.action in conversion_actions or action.action in {"classify_as_categorical", "normalize_case"}:
             continue

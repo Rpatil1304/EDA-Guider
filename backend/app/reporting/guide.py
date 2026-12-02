@@ -671,17 +671,43 @@ def generate_eda_guide_report(
             "",
         ])
 
+    viz_recommendations = result.get("visualization_recommendations")
+    if hasattr(viz_recommendations, "model_dump"):
+        viz_list = viz_recommendations.model_dump().get("recommendations", [])
+    elif isinstance(viz_recommendations, dict):
+        viz_list = viz_recommendations.get("recommendations", [])
+    else:
+        viz_list = []
+
     lines.extend([
         "## Part 8 - Next EDA steps",
         "",
-        "The next stages will use the statistical evidence above to provide:",
+        "### Visualization recommendations",
         "",
-        "1. Deterministic visualization recommendations",
+    ])
+
+    if viz_list:
+        for rec in viz_list:
+            chart_type = rec.get("chart_type", "chart")
+            cols = ", ".join(map(str, rec.get("columns", [])))
+            reason = rec.get("reason", "")
+            lines.append(f"- **{chart_type}** ({cols}): {reason}")
+        lines.append("")
+    else:
+        lines.extend([
+            "No deterministic visualization recommendations were produced.",
+            "",
+        ])
+
+    lines.extend([
+        "The next stages use the statistical and visualization evidence above to provide:",
+        "",
+        "1. Visualization recommendations validation",
         "2. Evidence-based insight generation",
         "3. Final EDA guidance",
         "",
-        "The visualization recommendation stage will remain rule-based, while "
-        "future LLM usage will be restricted to reasoning over structured "
+        "The visualization recommendation stage remains rule-based, while "
+        "LLM usage is restricted to reasoning over structured "
         "privacy-safe evidence.",
         "",
     ])

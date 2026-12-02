@@ -1,11 +1,18 @@
 
+import io
+import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Annotated, Optional
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 
+from app.ingestion.loader import SUPPORTED_EXTENSIONS, load_file
 from app.orchestration.pipeline import run_preprocessing_pipeline
+from app.preprocessing.preprocessor import execute_preprocessing_plan
+from app.schemas.preprocessing import PreprocessingPlan
 from app.clean_query.router import clean_router
 
 
@@ -19,10 +26,16 @@ app = FastAPI(
 # CORS configuration
 # ============================================================
 
+_CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", "*").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials="*" not in _CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -51,13 +64,50 @@ async def health_check():
 # Dataset analysis
 # ============================================================
 
-@app.post("/analyze")
-async def analyze(file: UploadFile = File(...)):
-    """
-    Analyze an uploaded CSV or Excel dataset.
+def _parse_sheet_name(sheet_name: str) -> int | str:
+    return int(sheet_name) if sheet_name.isdigit() else sheet_name
 
-    The uploaded file is temporarily saved and passed
-    to the existing EDA-Guider pipeline.
+
+def _normalize_delimiter(delimiter: Optional[str]) -> Optional[str]:
+    if not delimiter or delimiter == "auto":
+        return None
+    mapping = {
+        ",": ",",
+        "comma": ",",
+        ";": ";",
+        "semicolon": ";",
+        "\t": "\t",
+        "\\t": "\t",
+        "tab": "\t",
+        "|": "|",
+        "pipe": "|",
+    }
+    resolved = mapping.get(delimiter.lower())
+    if resolved is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported delimiter. Use comma, semicolon, tab, or pipe.",
+        )
+    return resolved
+
+
+@app.post("/analyze")
+def analyze(
+    file: UploadFile = File(...),
+    date_dayfirst: Annotated[Optional[bool], Query()] = None,
+    case_strategy: Annotated[str, Query(pattern="^(lower|upper|title)$")] = "lower",
+    data_loss_threshold: Annotated[float, Query(ge=0.0, le=1.0)] = 0.30,
+    sheet_name: Annotated[str, Query()] = "0",
+    has_header: Annotated[Optional[bool], Query()] = None,
+    delimiter: Annotated[Optional[str], Query()] = None,
+    convert_null_like: Annotated[bool, Query()] = False,
+    dataset_context: Annotated[Optional[str], Query(max_length=300)] = None,
+):
+    """
+    Analyze an uploaded tabular dataset.
+
+    Defined as a synchronous FastAPI path operation so FastAPI runs it in a
+    worker threadpool without blocking the ASGI event loop.
     """
 
     if not file.filename:
@@ -67,32 +117,28 @@ async def analyze(file: UploadFile = File(...)):
         )
 
     file_extension = Path(file.filename).suffix.lower()
+    extension_name = file_extension.lstrip(".")
 
-    supported_extensions = {
-        ".csv",
-        ".tsv",
-        ".xlsx",
-        ".xls",
-        ".xlsm",
-    }
-
-    if file_extension not in supported_extensions:
+    if extension_name not in SUPPORTED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
             detail=(
                 "Unsupported file format. "
-                "Supported formats are CSV, TSV, XLS, XLSX, and XLSM."
+                "Supported formats are CSV, TSV, XLS, XLSX, XLSM, JSON, and JSONL."
             ),
         )
 
     temporary_path = None
+    parsed_sheet = _parse_sheet_name(sheet_name)
+    parsed_delimiter = _normalize_delimiter(delimiter)
 
     try:
         # --------------------------------------------------------
         # Save uploaded file temporarily
         # --------------------------------------------------------
 
-        file_content = await file.read()
+        file.file.seek(0)
+        file_content = file.file.read()
 
         with NamedTemporaryFile(
             delete=False,
@@ -107,7 +153,17 @@ async def analyze(file: UploadFile = File(...)):
         # --------------------------------------------------------
 
         result = run_preprocessing_pipeline(
-            temporary_path
+            temporary_path,
+            data_loss_threshold=data_loss_threshold,
+            case_strategy=case_strategy,
+            date_dayfirst=date_dayfirst,
+            sheet_name=parsed_sheet,
+            generate_ydata_reports=False,
+            save_debug_csv=False,
+            header_override=has_header,
+            delimiter_override=parsed_delimiter,
+            convert_null_like=convert_null_like,
+            dataset_context=dataset_context,
         )
 
         # --------------------------------------------------------
@@ -119,10 +175,6 @@ async def analyze(file: UploadFile = File(...)):
             pipeline_error = result.get(
                 "pipeline_error"
             )
-
-            print("\n================ PIPELINE ERROR ================")
-            print(pipeline_error)
-            print("=================================================\n")
 
             raise HTTPException(
                 status_code=500,
@@ -144,6 +196,10 @@ async def analyze(file: UploadFile = File(...)):
 
             "ingestion": result.get(
                 "ingestion_report"
+            ),
+
+            "structural": result.get(
+                "structural_report"
             ),
 
             "raw_profile": result.get(
@@ -199,6 +255,8 @@ async def analyze(file: UploadFile = File(...)):
                 if result.get("final_eda_report")
                 else None
             ),
+
+            "llm_warnings": result.get("llm_warnings", []),
         }
 
     except HTTPException:
@@ -228,4 +286,72 @@ async def analyze(file: UploadFile = File(...)):
                 )
             except Exception:
                 pass
+
+
+@app.post("/export-cleaned")
+def export_cleaned(
+    file: UploadFile = File(...),
+    date_dayfirst: Annotated[Optional[bool], Query()] = None,
+    case_strategy: Annotated[str, Query(pattern="^(lower|upper|title)$")] = "lower",
+    data_loss_threshold: Annotated[float, Query(ge=0.0, le=1.0)] = 0.30,
+    sheet_name: Annotated[str, Query()] = "0",
+    has_header: Annotated[Optional[bool], Query()] = None,
+    delimiter: Annotated[Optional[str], Query()] = None,
+    convert_null_like: Annotated[bool, Query()] = False,
+):
+    """Run deterministic preprocessing locally and stream the cleaned CSV."""
+
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="No filename was provided.")
+
+    file_extension = Path(file.filename).suffix.lower()
+    if file_extension.lstrip(".") not in SUPPORTED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Unsupported file format. "
+                "Supported formats are CSV, TSV, XLS, XLSX, XLSM, JSON, and JSONL."
+            ),
+        )
+
+    file.file.seek(0)
+    raw_bytes = file.file.read()
+    buffer = io.BytesIO(raw_bytes)
+    buffer.name = file.filename
+    parsed_sheet = _parse_sheet_name(sheet_name)
+    parsed_delimiter = _normalize_delimiter(delimiter)
+
+    try:
+        df, report = load_file(
+            buffer,
+            date_dayfirst=date_dayfirst,
+            sheet_name=parsed_sheet,
+            header_override=has_header,
+            delimiter_override=parsed_delimiter,
+            convert_null_like=convert_null_like,
+        )
+        if df is None or report.get("status") != "success":
+            errors = report.get("errors") or [{"message": "Failed to load file."}]
+            raise ValueError(errors[0].get("message", "Failed to load file."))
+        plan = PreprocessingPlan.model_validate(report["preprocessing_plan"])
+        cleaned_df, _ = execute_preprocessing_plan(
+            df,
+            plan,
+            data_loss_threshold=data_loss_threshold,
+            case_strategy=case_strategy,
+            date_dayfirst=date_dayfirst,
+        )
+        csv_bytes = cleaned_df.to_csv(index=False).encode("utf-8")
+    except Exception as error:
+        raise HTTPException(
+            status_code=400,
+            detail={"message": "Failed to export cleaned dataset.", "error": str(error)},
+        )
+
+    download_name = f"{Path(file.filename).stem}_cleaned.csv"
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
+    )
 

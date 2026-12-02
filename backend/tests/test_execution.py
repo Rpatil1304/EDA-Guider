@@ -260,3 +260,61 @@ def test_unknown_action_is_distinguished_from_deliberate_review_skip():
     assert cleaned.equals(raw)
     assert next(entry for entry in log if entry["action"] == "future_action")["status"] == "unsupported"
     assert next(entry for entry in log if entry["action"] == "review_outliers")["status"] == "needs_review"
+
+
+def test_conversions_treat_null_like_markers_as_missing_not_data_loss():
+    raw = pd.DataFrame(
+        {
+            "amount": ["10", "NA", "", "20", "missing"],
+            "active": ["yes", "no", "NA", "", "yes"],
+            "event_date": ["01/02/2025", "02/03/2025", "NA", "", "03/04/2025"],
+        }
+    )
+    plan = make_plan(
+        PreprocessingAction(
+            columns=["amount"], action="convert_to_numeric", confidence=1.0, reason="test"
+        ),
+        PreprocessingAction(
+            columns=["active"], action="convert_to_boolean", confidence=1.0, reason="test"
+        ),
+        PreprocessingAction(
+            columns=["event_date"],
+            action="convert_to_datetime",
+            confidence=1.0,
+            parameters={"dayfirst": True},
+            reason="test",
+        ),
+    )
+
+    cleaned, log = execute_preprocessing_plan(raw, plan)
+
+    assert pd.api.types.is_numeric_dtype(cleaned["amount"])
+    assert cleaned["amount"].dropna().tolist() == [10.0, 20.0]
+    assert cleaned["active"].dropna().tolist() == [True, False, True]
+    assert cleaned["event_date"].dropna().dt.strftime("%Y-%m-%d").tolist() == [
+        "2025-02-01",
+        "2025-03-02",
+        "2025-04-03",
+    ]
+    for action_name in ("convert_to_numeric", "convert_to_boolean", "convert_to_datetime"):
+        entry = next(item for item in log if item["action"] == action_name)
+        assert entry["status"] == "executed"
+        assert entry["invalid_non_null_count"] == 0
+
+
+def test_multicolumn_action_is_not_logged_as_unsupported():
+    raw = pd.DataFrame({"a": ["NA", "1"], "b": ["", "2"]})
+    plan = make_plan(
+        PreprocessingAction(
+            columns=["a", "b"],
+            action="replace_null_like",
+            confidence=1.0,
+            reason="test",
+        )
+    )
+
+    cleaned, log = execute_preprocessing_plan(raw, plan)
+
+    assert cleaned["a"].isna().iloc[0]
+    assert cleaned["b"].isna().iloc[0]
+    assert not any(entry["status"] == "unsupported" for entry in log)

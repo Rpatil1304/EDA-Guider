@@ -4,6 +4,7 @@ Top-level orchestrator for the ingestion through reporting stage.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +89,8 @@ def _initial_result() -> dict[str, Any]:
         "eda_report_evidence": None,
 
         "final_eda_report": None,
+        "llm_warnings": [],
+        "dataset_context": None,
 
         # ============================================================
         # Internal data
@@ -314,6 +317,13 @@ def run_preprocessing_pipeline(
     data_loss_threshold: float = 0.30,
     case_strategy: str = "lower",
     date_dayfirst: bool | None = None,
+    sheet_name: int | str = 0,
+    generate_ydata_reports: bool = True,
+    save_debug_csv: bool | None = None,
+    header_override: bool | None = None,
+    delimiter_override: str | None = None,
+    convert_null_like: bool = False,
+    dataset_context: str | None = None,
 ) -> dict[str, Any]:
     """
     Run the complete EDA-Guider pipeline.
@@ -341,6 +351,7 @@ def run_preprocessing_pipeline(
     """
 
     result = _initial_result()
+    result["dataset_context"] = dataset_context.strip() if isinstance(dataset_context, str) and dataset_context.strip() else None
 
     # ================================================================
     # Parts 1-4:
@@ -352,6 +363,10 @@ def run_preprocessing_pipeline(
         dataframe, ingestion_report = load_file(
             file_path_or_buffer,
             date_dayfirst=date_dayfirst,
+            sheet_name=sheet_name,
+            header_override=header_override,
+            delimiter_override=delimiter_override,
+            convert_null_like=convert_null_like,
         )
 
     except Exception as error:
@@ -403,20 +418,26 @@ def run_preprocessing_pipeline(
     # Generate raw YData profile before preprocessing.
     # ================================================================
 
-    try:
-        result["raw_ydata_profile_report"] = (
-            _generate_ydata_profile(
-                dataframe,
-                file_path_or_buffer,
-                "raw",
+    if generate_ydata_reports:
+        try:
+            result["raw_ydata_profile_report"] = (
+                _generate_ydata_profile(
+                    dataframe,
+                    file_path_or_buffer,
+                    "raw",
+                )
             )
-        )
 
-    except Exception as error:
+        except Exception as error:
+            result["raw_ydata_profile_report"] = {
+                "status": "error",
+                "output_path": None,
+                "error": str(error),
+            }
+    else:
         result["raw_ydata_profile_report"] = {
-            "status": "error",
+            "status": "skipped",
             "output_path": None,
-            "error": str(error),
         }
 
     if result["structural_report"] is None:
@@ -492,25 +513,37 @@ def run_preprocessing_pipeline(
                 ),
             )
 
-        _save_cleaned_dataset_for_debug(
-            cleaned_dataframe,
-            file_path_or_buffer,
+        should_save_debug = (
+            save_debug_csv
+            if save_debug_csv is not None
+            else os.getenv("EDA_DEBUG_SAVE_CLEANED") == "1"
         )
-
-        try:
-            result["cleaned_ydata_profile_report"] = (
-                _generate_ydata_profile(
-                    cleaned_dataframe,
-                    file_path_or_buffer,
-                    "cleaned",
-                )
+        if should_save_debug:
+            _save_cleaned_dataset_for_debug(
+                cleaned_dataframe,
+                file_path_or_buffer,
             )
 
-        except Exception as error:
+        if generate_ydata_reports:
+            try:
+                result["cleaned_ydata_profile_report"] = (
+                    _generate_ydata_profile(
+                        cleaned_dataframe,
+                        file_path_or_buffer,
+                        "cleaned",
+                    )
+                )
+
+            except Exception as error:
+                result["cleaned_ydata_profile_report"] = {
+                    "status": "error",
+                    "output_path": None,
+                    "error": str(error),
+                }
+        else:
             result["cleaned_ydata_profile_report"] = {
-                "status": "error",
+                "status": "skipped",
                 "output_path": None,
-                "error": str(error),
             }
 
     except Exception as error:
@@ -657,10 +690,14 @@ def run_preprocessing_pipeline(
                 visualization_recommendations=(
                     visualization_recommendation_data
                 ),
+                dataset_context=result.get("dataset_context"),
             )
         )
 
-    except Exception:
+    except Exception as error:
+        result["llm_warnings"].append(
+            f"Visualization validation LLM unavailable ({type(error).__name__}: {error}); used deterministic fallback."
+        )
         result["llm_visualization_validation"] = (
             fallback_visualization_validation(
                 visualization_recommendation_data
@@ -710,9 +747,12 @@ def run_preprocessing_pipeline(
             result["final_eda_report"] = (
                 generate_final_report(result)
             )
-        except Exception:
+        except Exception as error:
             # The structured evidence and deterministic recommendations are
             # still valid when the optional narrative model is unavailable.
+            result["llm_warnings"].append(
+                f"Final report LLM unavailable ({type(error).__name__}: {error}); returning structured evidence."
+            )
             result["final_eda_report"] = None
 
     except Exception as error:

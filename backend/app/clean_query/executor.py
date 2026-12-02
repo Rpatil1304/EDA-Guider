@@ -13,6 +13,7 @@ import io
 import json
 import math
 import re
+import threading
 import traceback
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -36,8 +37,101 @@ ALLOWED_MODULES = {
 }
 
 DISALLOWED_CALLS = {
-    "open", "eval", "exec", "compile", "__import__", "breakpoint", "input"
+    "open",
+    "eval",
+    "exec",
+    "compile",
+    "__import__",
+    "breakpoint",
+    "input",
+    "getattr",
+    "setattr",
+    "delattr",
+    "globals",
+    "locals",
+    "vars",
+    "dir",
+    "memoryview",
+    "exit",
+    "quit",
 }
+
+DISALLOWED_IO_AND_DANGEROUS_ATTRS = {
+    "read_csv",
+    "read_excel",
+    "read_json",
+    "read_sql",
+    "read_sql_query",
+    "read_sql_table",
+    "read_parquet",
+    "read_feather",
+    "read_pickle",
+    "read_html",
+    "read_fwf",
+    "read_table",
+    "read_clipboard",
+    "to_csv",
+    "to_excel",
+    "to_json",
+    "to_sql",
+    "to_parquet",
+    "to_feather",
+    "to_pickle",
+    "to_html",
+    "to_clipboard",
+    "save",
+    "savez",
+    "savez_compressed",
+    "load",
+    "fromfile",
+    "tofile",
+    "system",
+    "popen",
+    "eval",
+    "exec",
+}
+
+_SAFE_BUILTIN_NAMES = {
+    "abs",
+    "all",
+    "any",
+    "bool",
+    "dict",
+    "divmod",
+    "enumerate",
+    "filter",
+    "float",
+    "frozenset",
+    "int",
+    "isinstance",
+    "issubclass",
+    "len",
+    "list",
+    "map",
+    "max",
+    "min",
+    "pow",
+    "print",
+    "range",
+    "repr",
+    "reversed",
+    "round",
+    "set",
+    "slice",
+    "sorted",
+    "str",
+    "sum",
+    "tuple",
+    "zip",
+    "Exception",
+    "ValueError",
+    "TypeError",
+    "KeyError",
+    "IndexError",
+    "ZeroDivisionError",
+}
+
+DEFAULT_EXECUTION_TIMEOUT_SECONDS = 15.0
 
 
 class CodeSecurityError(Exception):
@@ -46,20 +140,7 @@ class CodeSecurityError(Exception):
 
 
 def validate_code_ast(code: str) -> None:
-    """Validate Python code against unauthorized imports or dangerous builtins.
-
-    Parameters
-    ----------
-    code : str
-        The Python code string to inspect.
-
-    Raises
-    ------
-    CodeSecurityError
-        If forbidden modules or functions are detected.
-    SyntaxError
-        If the code is invalid Python syntax.
-    """
+    """Validate Python code against unauthorized imports, dunder escapes, or dangerous calls."""
     try:
         tree = ast.parse(code)
     except SyntaxError as e:
@@ -83,6 +164,24 @@ def validate_code_ast(code: str) -> None:
                         f"Security error: import from unknown or unauthorized library '{node.module}' is prohibited. "
                         f"Only {sorted(ALLOWED_MODULES)} are allowed."
                     )
+
+        # Block dunder attribute access (e.g. __class__, __subclasses__, __globals__)
+        # and file/network I/O methods on pandas/numpy objects.
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__") or node.attr.endswith("__"):
+                raise CodeSecurityError(
+                    f"Security error: access to dunder attribute '{node.attr}' is prohibited."
+                )
+            if node.attr in DISALLOWED_IO_AND_DANGEROUS_ATTRS:
+                raise CodeSecurityError(
+                    f"Security error: attribute/method '{node.attr}' is prohibited in the query sandbox."
+                )
+
+        elif isinstance(node, ast.Name):
+            if node.id.startswith("__"):
+                raise CodeSecurityError(
+                    f"Security error: access to dunder identifier '{node.id}' is prohibited."
+                )
 
         # Disallow forbidden function calls
         elif isinstance(node, ast.Call):
@@ -144,22 +243,23 @@ def _serialize_output(val: Any) -> Tuple[Any, str]:
 def _execute_code_once(
     code: str,
     df: pd.DataFrame,
+    timeout_seconds: float = DEFAULT_EXECUTION_TIMEOUT_SECONDS,
 ) -> Dict[str, Any]:
-    """Perform a single isolated execution run.
+    """Perform a single isolated execution run with an execution timeout.
 
-    Raises exceptions if code fails.
+    Raises exceptions if code fails or exceeds ``timeout_seconds``.
     """
     validate_code_ast(code)
 
     # Isolated DataFrame copy
     df_isolated = df.copy(deep=True)
 
-    # Safe restricted namespace
+    # Allowlisted restricted builtins
     builtins_dict = __builtins__ if isinstance(__builtins__, dict) else vars(__builtins__)
     safe_builtins = {
         name: builtins_dict[name]
-        for name in builtins_dict
-        if name not in DISALLOWED_CALLS and not name.startswith("_")
+        for name in _SAFE_BUILTIN_NAMES
+        if name in builtins_dict
     }
 
     # Custom safe import that strictly enforces ALLOWED_MODULES
@@ -186,9 +286,24 @@ def _execute_code_once(
     }
 
     stdout_capture = io.StringIO()
+    exec_error: list[BaseException] = []
 
-    with contextlib.redirect_stdout(stdout_capture):
-        exec(code, local_namespace)
+    def _runner() -> None:
+        try:
+            with contextlib.redirect_stdout(stdout_capture):
+                exec(code, local_namespace)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            exec_error.append(exc)
+
+    worker = threading.Thread(target=_runner, daemon=True)
+    worker.start()
+    worker.join(timeout=timeout_seconds)
+    if worker.is_alive():
+        raise TimeoutError(
+            f"Code execution exceeded the {timeout_seconds:.0f}s sandbox timeout."
+        )
+    if exec_error:
+        raise exec_error[0]
 
     stdout_text = stdout_capture.getvalue().strip()
 

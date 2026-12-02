@@ -10,6 +10,12 @@ from typing import Any
 # Helper Functions
 # ---------------------------------------------------------------------------
 
+_MAX_SCATTER_PAIRS = 15
+_MAX_LINE_CHARTS = 15
+_MAX_GROUPED_BAR_CHARTS = 15
+_MAX_STACKED_BAR_CHARTS = 10
+
+
 def _get_columns_by_type(
     statistical_profile: dict[str, Any],
     column_type: str,
@@ -29,6 +35,32 @@ def _get_columns_by_type(
         return list(statistical_profile.get("boolean_columns", {}).keys())
 
     return []
+
+
+def _is_varying(
+    statistical_profile: dict[str, Any],
+    column: str,
+) -> bool:
+    """Return True when the column has at least two distinct non-null values."""
+
+    return _get_unique_count(statistical_profile, column) >= 2
+
+
+def _pair_abs_correlation(
+    statistical_profile: dict[str, Any],
+    col_x: str,
+    col_y: str,
+) -> float:
+    matrix = statistical_profile.get("correlation_matrix", {})
+    if not isinstance(matrix, dict):
+        return 0.0
+    value = matrix.get(col_x, {}).get(col_y)
+    if value is None:
+        value = matrix.get(col_y, {}).get(col_x)
+    try:
+        return abs(float(value)) if value is not None else 0.0
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _get_unique_count(
@@ -94,12 +126,13 @@ def _get_row_count(
 def recommend_histograms(
     statistical_profile: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Recommend histograms for numeric columns."""
+    """Recommend histograms for varying numeric columns."""
 
-    numeric_columns = _get_columns_by_type(
-        statistical_profile,
-        "numeric",
-    )
+    numeric_columns = [
+        column
+        for column in _get_columns_by_type(statistical_profile, "numeric")
+        if _is_varying(statistical_profile, column)
+    ]
 
     recommendations = []
 
@@ -128,12 +161,13 @@ def recommend_histograms(
 def recommend_box_plots(
     statistical_profile: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Recommend box plots for numeric columns."""
+    """Recommend box plots for varying numeric columns."""
 
-    numeric_columns = _get_columns_by_type(
-        statistical_profile,
-        "numeric",
-    )
+    numeric_columns = [
+        column
+        for column in _get_columns_by_type(statistical_profile, "numeric")
+        if _is_varying(statistical_profile, column)
+    ]
 
     recommendations = []
 
@@ -162,12 +196,18 @@ def recommend_box_plots(
 def recommend_bar_charts(
     statistical_profile: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Recommend bar charts for categorical columns."""
+    """Recommend bar charts for categorical and boolean columns."""
 
-    categorical_columns = _get_columns_by_type(
-        statistical_profile,
-        "categorical",
-    )
+    categorical_columns = [
+        column
+        for column in _get_columns_by_type(statistical_profile, "categorical")
+        if _is_varying(statistical_profile, column)
+    ]
+    boolean_columns = [
+        column
+        for column in _get_columns_by_type(statistical_profile, "boolean")
+        if _is_varying(statistical_profile, column)
+    ]
 
     recommendations = []
 
@@ -186,43 +226,62 @@ def recommend_bar_charts(
             }
         )
 
+    for column in boolean_columns:
+        recommendations.append(
+            {
+                "rule_id": "BOOLEAN_BAR",
+                "chart_type": "bar_chart",
+                "columns": [column],
+                "reason": (
+                    f"'{column}' is boolean, so a bar chart can "
+                    "show the frequency of True and False values."
+                ),
+                "confidence": 0.90,
+                "priority": "high",
+            }
+        )
+
     return recommendations
 
 
 # ---------------------------------------------------------------------------
-# 4. Pie / Donut Chart
+# 4. Pie Chart
 # ---------------------------------------------------------------------------
 
 def recommend_pie_charts(
     statistical_profile: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Recommend pie/donut charts for low-cardinality categorical columns."""
+    """Recommend pie charts for low-cardinality categorical and boolean columns."""
 
     categorical_columns = _get_columns_by_type(
         statistical_profile,
         "categorical",
     )
+    boolean_columns = _get_columns_by_type(
+        statistical_profile,
+        "boolean",
+    )
 
     recommendations = []
 
-    for column in categorical_columns:
+    for column in categorical_columns + boolean_columns:
         unique_count = _get_unique_count(
             statistical_profile,
             column,
         )
 
-        # Pie/Donut charts become difficult to interpret with many
+        # Pie charts become difficult to interpret with many
         # categories, so restrict them to low-cardinality columns.
         if 2 <= unique_count <= 6:
             recommendations.append(
                 {
                     "rule_id": "LOW_CARDINALITY_PIE",
-                    "chart_type": "pie_donut_chart",
+                    "chart_type": "pie_chart",
                     "columns": [column],
                     "reason": (
                         f"'{column}' has {unique_count} categories, "
                         "which is a manageable number for showing "
-                        "category proportions using a pie or donut chart."
+                        "category proportions using a pie chart."
                     ),
                     "confidence": 0.85,
                     "priority": "medium",
@@ -239,16 +298,23 @@ def recommend_pie_charts(
 def recommend_scatter_plots(
     statistical_profile: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Recommend scatter plots for numeric column pairs."""
+    """Recommend scatter plots for top varying numeric column pairs."""
 
-    numeric_columns = _get_columns_by_type(
-        statistical_profile,
-        "numeric",
+    numeric_columns = [
+        column
+        for column in _get_columns_by_type(statistical_profile, "numeric")
+        if _is_varying(statistical_profile, column)
+    ]
+
+    pairs = list(combinations(numeric_columns, 2))
+    pairs.sort(
+        key=lambda pair: _pair_abs_correlation(statistical_profile, pair[0], pair[1]),
+        reverse=True,
     )
 
     recommendations = []
 
-    for column_x, column_y in combinations(numeric_columns, 2):
+    for column_x, column_y in pairs[:_MAX_SCATTER_PAIRS]:
         recommendations.append(
             {
                 "rule_id": "NUMERIC_NUMERIC_SCATTER",
@@ -273,22 +339,26 @@ def recommend_scatter_plots(
 def recommend_line_charts(
     statistical_profile: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Recommend line charts for datetime and numeric combinations."""
+    """Recommend line charts for datetime and varying numeric combinations."""
 
-    datetime_columns = _get_columns_by_type(
-        statistical_profile,
-        "datetime",
-    )
+    datetime_columns = [
+        column
+        for column in _get_columns_by_type(statistical_profile, "datetime")
+        if _is_varying(statistical_profile, column)
+    ]
 
-    numeric_columns = _get_columns_by_type(
-        statistical_profile,
-        "numeric",
-    )
+    numeric_columns = [
+        column
+        for column in _get_columns_by_type(statistical_profile, "numeric")
+        if _is_varying(statistical_profile, column)
+    ]
 
     recommendations = []
 
     for datetime_column in datetime_columns:
         for numeric_column in numeric_columns:
+            if len(recommendations) >= _MAX_LINE_CHARTS:
+                return recommendations
             recommendations.append(
                 {
                     "rule_id": "DATETIME_NUMERIC_LINE",
@@ -324,10 +394,11 @@ def recommend_grouped_bar_charts(
         "categorical",
     )
 
-    numeric_columns = _get_columns_by_type(
-        statistical_profile,
-        "numeric",
-    )
+    numeric_columns = [
+        column
+        for column in _get_columns_by_type(statistical_profile, "numeric")
+        if _is_varying(statistical_profile, column)
+    ]
 
     recommendations = []
 
@@ -341,6 +412,8 @@ def recommend_grouped_bar_charts(
         # categorical variables.
         if 2 <= unique_count <= 20:
             for numeric_column in numeric_columns:
+                if len(recommendations) >= _MAX_GROUPED_BAR_CHARTS:
+                    return recommendations
                 recommendations.append(
                     {
                         "rule_id": "CATEGORICAL_NUMERIC_GROUPED_BAR",
@@ -380,6 +453,8 @@ def recommend_stacked_bar_charts(
     recommendations = []
 
     for column_x, column_y in combinations(categorical_columns, 2):
+        if len(recommendations) >= _MAX_STACKED_BAR_CHARTS:
+            break
 
         unique_x = _get_unique_count(
             statistical_profile,
@@ -430,6 +505,8 @@ def recommend_100_percent_stacked_bar_charts(
     recommendations = []
 
     for column_x, column_y in combinations(categorical_columns, 2):
+        if len(recommendations) >= _MAX_STACKED_BAR_CHARTS:
+            break
 
         unique_x = _get_unique_count(
             statistical_profile,
@@ -470,12 +547,13 @@ def recommend_100_percent_stacked_bar_charts(
 def recommend_correlation_heatmaps(
     statistical_profile: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Recommend correlation heatmaps for multiple numeric columns."""
+    """Recommend correlation heatmaps for multiple varying numeric columns."""
 
-    numeric_columns = _get_columns_by_type(
-        statistical_profile,
-        "numeric",
-    )
+    numeric_columns = [
+        column
+        for column in _get_columns_by_type(statistical_profile, "numeric")
+        if _is_varying(statistical_profile, column)
+    ]
 
     if len(numeric_columns) < 2:
         return []
@@ -483,7 +561,7 @@ def recommend_correlation_heatmaps(
     return [
         {
             "rule_id": "MULTIPLE_NUMERIC_CORRELATION",
-            "chart_type": "correlation_heatmap",
+            "chart_type": "heatmap",
             "columns": numeric_columns,
             "reason": (
                 "Multiple numeric columns are available, so a correlation "
@@ -573,12 +651,13 @@ def recommend_missingness_heatmaps(
 def recommend_violin_plots(
     statistical_profile: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Recommend violin plots for sufficiently large numeric datasets."""
+    """Recommend violin plots for sufficiently large varying numeric datasets."""
 
-    numeric_columns = _get_columns_by_type(
-        statistical_profile,
-        "numeric",
-    )
+    numeric_columns = [
+        column
+        for column in _get_columns_by_type(statistical_profile, "numeric")
+        if _is_varying(statistical_profile, column)
+    ]
 
     row_count = _get_row_count(statistical_profile)
 
@@ -613,12 +692,13 @@ def recommend_violin_plots(
 def recommend_qq_plots(
     statistical_profile: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Recommend QQ plots for numeric columns."""
+    """Recommend QQ plots for varying numeric columns."""
 
-    numeric_columns = _get_columns_by_type(
-        statistical_profile,
-        "numeric",
-    )
+    numeric_columns = [
+        column
+        for column in _get_columns_by_type(statistical_profile, "numeric")
+        if _is_varying(statistical_profile, column)
+    ]
 
     row_count = _get_row_count(statistical_profile)
 
@@ -653,12 +733,13 @@ def recommend_qq_plots(
 def recommend_pair_plots(
     statistical_profile: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Recommend a pair plot when there are multiple numeric columns."""
+    """Recommend a pair plot when there are multiple varying numeric columns."""
 
-    numeric_columns = _get_columns_by_type(
-        statistical_profile,
-        "numeric",
-    )
+    numeric_columns = [
+        column
+        for column in _get_columns_by_type(statistical_profile, "numeric")
+        if _is_varying(statistical_profile, column)
+    ]
 
     # Pair plots become difficult to interpret and expensive when there
     # are too many numeric variables.

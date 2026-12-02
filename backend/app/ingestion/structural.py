@@ -111,8 +111,18 @@ def validate_structure(
     normalized = df.copy()
 
     duplicate_value_columns = []
+    column_signatures = [
+        (
+            normalized.iloc[:, idx].dtype,
+            int(normalized.iloc[:, idx].nunique(dropna=False)),
+        )
+        for idx in range(len(normalized.columns))
+    ]
     for left_index, left_name in enumerate(normalized.columns):
+        left_sig = column_signatures[left_index]
         for right_index in range(left_index + 1, len(normalized.columns)):
+            if left_sig != column_signatures[right_index]:
+                continue
             if normalized.iloc[:, left_index].equals(normalized.iloc[:, right_index]):
                 duplicate_value_columns.append(
                     [str(left_name), str(normalized.columns[right_index])]
@@ -131,30 +141,33 @@ def validate_structure(
             "Duplicate column names were renamed with deterministic suffixes."
         )
 
-    original_columns = list(normalized.columns)
+    pre_normalization_columns = list(normalized.columns)
     original_index_names = {
         index: str(column).strip().lower()
-        for index, column in enumerate(original_columns)
+        for index, column in enumerate(pre_normalization_columns)
     }
     normalized.columns = [
         _normalize_column_name(column, index)
         for index, column in enumerate(normalized.columns)
     ]
-    report["normalized_columns"] = [
-        {"original": str(before), "new": after}
-        for before, after in zip(original_columns, normalized.columns)
-        if str(before) != after
-    ]
     normalized.columns, normalization_changes = _unique_column_names(normalized.columns)
     report["renamed_columns"].extend(normalization_changes)
+    report["normalized_columns"] = [
+        {"original": str(before), "new": str(after)}
+        for before, after in zip(pre_normalization_columns, normalized.columns)
+        if str(before) != str(after)
+    ]
 
+    zero_based_index = pd.Series(range(len(normalized)), index=normalized.index)
+    one_based_index = pd.Series(range(1, len(normalized) + 1), index=normalized.index)
     index_like_columns = [
-        str(original_columns[index])
+        str(pre_normalization_columns[index])
         for index, column in enumerate(normalized.columns)
         if original_index_names[index] in {"", "unnamed: 0", "index"}
         and pd.api.types.is_numeric_dtype(normalized[column])
-        and normalized[column].reset_index(drop=True).equals(
-            pd.Series(range(len(normalized)), index=normalized.index)
+        and (
+            normalized[column].reset_index(drop=True).equals(zero_based_index.reset_index(drop=True))
+            or normalized[column].reset_index(drop=True).equals(one_based_index.reset_index(drop=True))
         )
     ]
     if index_like_columns:
