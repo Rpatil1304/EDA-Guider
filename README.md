@@ -88,68 +88,6 @@ EDA-Guider/
 └── README.md
 ```
 
----
-
-## Getting Started
-
-### Prerequisites
-- Python 3.11 or higher
-- Google Gemini API key ([Google AI Studio](https://aistudio.google.com/))
-
-### 1. Clone the Repository
-```bash
-git clone https://github.com/your-username/EDA-Guider.git
-cd EDA-Guider
-```
-
-### 2. Backend Setup
-1. Create and activate a virtual environment:
-   ```bash
-   # Windows (PowerShell)
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-
-   # Linux / macOS
-   python3 -m venv .venv
-   source .venv/bin/activate
-   ```
-
-2. Install dependencies:
-   ```bash
-   pip install --upgrade pip
-   pip install -r backend/requirements.txt
-   ```
-
-3. Configure environment variables in `backend/.env`:
-   ```ini
-   GOOGLE_API_KEY="your-google-gemini-api-key"
-   GEMINI_MODEL="gemini-3.1-flash-lite-preview"
-   DEBUG=False
-   ```
-
-4. Start the backend server:
-   ```bash
-   cd backend
-   uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
-   ```
-   API documentation will be available at `http://127.0.0.1:8000/docs`.
-
-### 3. Frontend Setup
-1. Open a separate terminal, activate the virtual environment, and navigate to `frontend`:
-   ```bash
-   cd frontend
-   streamlit run app.py
-   ```
-2. The user interface will open in your browser at `http://localhost:8501`.
-
-### 4. Running with Docker
-```bash
-docker-compose up --build
-```
-- Backend: `http://localhost:8000`
-- API Docs: `http://localhost:8000/docs`
-
----
 
 ## Security and Privacy
 
@@ -157,8 +95,3 @@ docker-compose up --build
 - **Immutability:** Operations run on deep copies of the data, leaving user input files untouched.
 - **Code Sandboxing:** All dynamically generated code passes through an AST parser before execution to prevent arbitrary code execution and restrict imports to an allowlist.
 
----
-
-## License
-
-This project is licensed under the MIT License.
